@@ -71,11 +71,21 @@ footer{padding:19px 0 0}
  </div>
 </header>
 <main class="wrap">
+ <p id="status" role="status"></p>
+ <section id="login" class="panel">
+  <div class="section-head"><h2>Entrar na plataforma</h2></div>
+  <form id="login-form" class="grid">
+   <label>E-mail<input name="email" type="email" autocomplete="username" required></label>
+   <label>Senha<input name="password" type="password" autocomplete="current-password" required></label>
+   <div class="actions full"><button class="primary">Entrar</button></div>
+  </form>
+ </section>
+ <div id="workspace" hidden>
+ <div class="section-head"><span id="signed-in" class="muted"></span><div class="actions"><button id="import-local" type="button" hidden>Importar dados deste navegador</button><button id="logout" type="button">Sair</button></div></div>
  <nav aria-label="Áreas da plataforma">
   <button type="button" data-page="equipe" aria-pressed="true" aria-controls="equipe">Equipe e perfis</button>
   <button type="button" data-page="documentos" aria-pressed="false" aria-controls="documentos">Documentos</button>
  </nav>
- <p id="status" role="status"></p>
  <section id="equipe" aria-label="Equipe e perfis">
   <section class="panel">
    <div class="section-head"><h2 id="person-heading">Cadastrar colaborador</h2></div>
@@ -111,7 +121,8 @@ footer{padding:19px 0 0}
    <div id="docs-list"></div>
   </section>
  </section>
- <footer>Os cadastros e arquivos ficam no navegador deste dispositivo. Abra o HTML no navegador para usar a plataforma.</footer>
+ <footer>Cadastros e documentos são compartilhados entre as contas autorizadas. Cada arquivo pode ter até 10 MB.</footer>
+ </div>
 </main>
 <script>
 'use strict';
@@ -121,48 +132,75 @@ const peopleForm = find('people-form');
 const docsForm = find('docs-form');
 const submitButtons = [peopleForm, docsForm].map(form => form.querySelector('[type=submit]'));
 const sortText = new Intl.Collator('pt-BR', { sensitivity: 'base' });
-let database;
+const endpoint = 'https://xpkgpwfbgoehwlddsuyg.supabase.co';
+const publicKey = 'sb_publishable_m1lHSuFeS9bsCFmqVOS_Ww_GzGEjCxD';
+const sessionKey = 'maisa-private-session';
+let session = null;
+let refreshPromise = null;
+let access = null;
 let editingId = null;
 let people = [];
 let documents = [];
 let busy = false;
 
-function openDatabase() {
-  return new Promise((resolve, reject) => {
-    const request = indexedDB.open('EssenzaMaisaGestaoPessoas', 1);
-    request.onupgradeneeded = () => {
-      request.result.createObjectStore('people', {keyPath:'id',autoIncrement:true});
-      request.result.createObjectStore('documents', {keyPath:'id',autoIncrement:true});
-    };
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error);
-    request.onblocked = () => reject(new Error('Banco de dados em uso'));
-  });
+async function request(path, {method = 'GET', body, token, prefer} = {}) {
+  const headers = {apikey: publicKey};
+  if (token) headers.Authorization = 'Bearer ' + token;
+  if (body !== undefined) headers['Content-Type'] = 'application/json';
+  if (prefer) headers.Prefer = prefer;
+  const response = await fetch(endpoint + path, {method, headers, body: JSON.stringify(body)});
+  if (!response.ok) {
+    const error = new Error('Falha na solicitação');
+    error.status = response.status;
+    throw error;
+  }
+  const result = await response.text();
+  return result ? JSON.parse(result) : null;
 }
 
-function transaction(stores, mode, run) {
-  return new Promise((resolve, reject) => {
-    const work = database.transaction(stores, mode);
-    work.oncomplete = () => resolve();
-    work.onabort = () => reject(work.error);
-    try {
-      run(work);
-    } catch (error) {
-      work.abort();
-      reject(error);
-    }
-  });
+function saveSession(value) {
+  session = value;
+  if (value) sessionStorage.setItem(sessionKey, JSON.stringify(value));
+  else sessionStorage.removeItem(sessionKey);
+}
+
+async function refreshSession() {
+  if (!refreshPromise) {
+    refreshPromise = request('/auth/v1/token?grant_type=refresh_token', {
+      method:'POST', body:{refresh_token:session.refresh_token}
+    }).then(saveSession).finally(() => { refreshPromise = null; });
+  }
+  await refreshPromise;
+}
+
+async function data(path, options = {}) {
+  if (!session) throw new Error('Sessão encerrada');
+  const token = session.access_token;
+  try {
+    return await request('/rest/v1/' + path,{...options,token});
+  } catch (error) {
+    if (error.status !== 401) throw error;
+    if (session?.access_token === token) await refreshSession();
+    return request('/rest/v1/' + path,{...options,token:session.access_token});
+  }
+}
+
+async function readAll(query) {
+  const rows = [];
+  for (let offset = 0; ; offset += 250) {
+    const page = await data(query + '&limit=250&offset=' + offset);
+    rows.push(...page);
+    if (page.length < 250) return rows;
+  }
 }
 
 async function refresh() {
-  let peopleRequest;
-  let documentsRequest;
-  await transaction(['people','documents'], 'readonly', work => {
-    peopleRequest = work.objectStore('people').getAll();
-    documentsRequest = work.objectStore('documents').getAll();
-  });
-  people = peopleRequest.result.sort((a,b) => sortText.compare(a.name,b.name));
-  documents = documentsRequest.result.sort((a,b) => b.id-a.id);
+  const [peopleRows, documentRows] = await Promise.all([
+    readAll('maisa_people?select=*&order=id'),
+    readAll('maisa_documents?select=id,personId,name,added,size&order=id')
+  ]);
+  people = peopleRows.sort((a,b) => sortText.compare(a.name,b.name));
+  documents = documentRows.sort((a,b) => b.added-a.added);
   const select = find('doc-person');
   const selected = select.value;
   select.replaceChildren(new Option('Documento geral',''));
@@ -179,7 +217,7 @@ function showStatus(message = '', error = false) {
 }
 
 async function changeData(action, message) {
-  if (!database || busy) return;
+  if (!access || busy) return;
   busy = true;
   submitButtons.forEach(button => button.disabled = true);
   showStatus();
@@ -188,9 +226,8 @@ async function changeData(action, message) {
     await refresh();
     showStatus(message);
   } catch (error) {
-    showStatus(error?.name === 'QuotaExceededError'
-      ? 'O armazenamento do navegador está cheio. Libere espaço ou tente com arquivos menores.'
-      : 'A operação falhou. Verifique o armazenamento do navegador e tente novamente.', true);
+    showStatus(error.userMessage ? error.message :
+      'A operação falhou. Verifique a conexão e tente novamente.', true);
   } finally {
     busy = false;
     submitButtons.forEach(button => button.disabled = false);
@@ -249,16 +286,7 @@ function editPerson(person) {
 function deletePerson(person) {
   if (busy || !confirm('Excluir o cadastro de ' + person.name + '? Os arquivos vinculados serão mantidos como documentos gerais.')) return;
   changeData(async () => {
-    await transaction(['people','documents'],'readwrite',work => {
-      work.objectStore('people').delete(person.id);
-      const request = work.objectStore('documents').openCursor();
-      request.onsuccess = () => {
-        const cursor = request.result;
-        if (!cursor) return;
-        if (cursor.value.personId === person.id) cursor.update({...cursor.value,personId:null});
-        cursor.continue();
-      };
-    });
+    await data('maisa_people?id=eq.' + person.id,{method:'DELETE'});
     if (editingId === person.id) resetPersonForm();
   },'Cadastro excluído.');
 }
@@ -272,21 +300,28 @@ function renderPeople() {
     const details = [person.position,person.unit,person.profile || 'Perfil a definir'].filter(Boolean).join(' · ');
     list.append(record(person.name,details,person.notes,[
       button('Editar',() => editPerson(person)),
-      button('Excluir',() => deletePerson(person),true)
+      ...(access === 'admin' ? [button('Excluir',() => deletePerson(person),true)] : [])
     ]));
   }
   if (!matches.length) list.append(element('p',query ? 'Nenhum colaborador encontrado.' : 'Nenhum colaborador cadastrado.','empty'));
 }
 
-function downloadDocument(doc) {
-  const url = URL.createObjectURL(doc.file);
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = doc.name;
-  document.body.append(link);
-  link.click();
-  link.remove();
-  setTimeout(() => URL.revokeObjectURL(url),30000);
+async function downloadDocument(doc) {
+  try {
+    const [stored] = await data('maisa_documents?select=contents&id=eq.' + doc.id);
+    if (!stored) throw new Error('Documento indisponível');
+    const bytes = Uint8Array.from(atob(stored.contents), char => char.charCodeAt(0));
+    const url = URL.createObjectURL(new Blob([bytes], { type:'application/octet-stream' }));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = doc.name;
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url),30000);
+  } catch {
+    showStatus('Não foi possível baixar o documento.',true);
+  }
 }
 
 function renderDocuments() {
@@ -299,15 +334,15 @@ function renderDocuments() {
     const owner = namesById.get(doc.personId) || 'Documento geral';
     if (!normalize(doc.name + ' ' + owner).includes(query)) continue;
     count++;
-    const size = new Intl.NumberFormat('pt-BR',{maximumFractionDigits:1}).format(doc.file.size / 1024);
+    const size = new Intl.NumberFormat('pt-BR',{maximumFractionDigits:1}).format(doc.size / 1024);
     const added = new Date(doc.added).toLocaleDateString('pt-BR');
     list.append(record(doc.name,[owner,added,size + ' KB'].join(' · '),'',[
       button('Baixar',() => downloadDocument(doc)),
-      button('Excluir',() => {
+      ...(access === 'admin' ? [button('Excluir',() => {
         if (!busy && confirm('Excluir o arquivo ' + doc.name + '?')) {
-          changeData(() => transaction(['documents'],'readwrite',work => work.objectStore('documents').delete(doc.id)),'Documento excluído.');
+          changeData(() => data('maisa_documents?id=eq.' + doc.id,{method:'DELETE'}),'Documento excluído.');
         }
-      },true)
+      },true)] : [])
     ]));
   }
   if (!count) list.append(element('p',query ? 'Nenhum documento encontrado.' : 'Nenhum documento salvo.','empty'));
@@ -324,46 +359,58 @@ peopleForm.addEventListener('submit',event => {
     peopleForm.elements.namedItem(field).focus();
     return;
   }
-  if (editingId !== null) person.id = editingId;
   changeData(async () => {
-    await transaction(['people'],'readwrite',work => {
-      const store = work.objectStore('people');
-      if (person.id === undefined) {
-        store.add(person);
-      } else {
-        const existing = store.get(person.id);
-        existing.onsuccess = () => {
-          if (existing.result) store.put(person);
-          else work.abort();
-        };
-      }
-    });
+    if (editingId === null) {
+      await data('maisa_people',{method:'POST',body:person});
+    } else {
+      const rows = await data('maisa_people?id=eq.' + editingId,{
+        method:'PATCH',body:person,prefer:'return=representation'
+      });
+      if (!rows.length) throw new Error('Cadastro indisponível');
+    }
     resetPersonForm();
   },'Cadastro salvo.');
 });
 
+function userError(message) {
+  return Object.assign(new Error(message),{userMessage:true});
+}
+
+async function encodeFile(file) {
+  if (file.size > 10 * 1024 * 1024) throw userError('O arquivo supera o limite de 10 MB: ' + file.name);
+  return new Promise((resolve,reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result.split(',')[1]);
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(file);
+  });
+}
+
+async function addDocument(file, personId, id, added = Date.now()) {
+  const contents = await encodeFile(file);
+  await data('maisa_documents',{method:'POST',
+    body:{id,personId,name:file.name,added,size:file.size,contents},
+    prefer:'resolution=ignore-duplicates'
+  });
+}
+
+let uploadBatch;
+docsForm.elements.namedItem('files').addEventListener('change', () => { uploadBatch = undefined; });
 docsForm.addEventListener('submit',event => {
   event.preventDefault();
   if (busy) return;
-  const chosen = docsForm.elements.namedItem('person').value;
+  const personId = docsForm.elements.namedItem('person').value || null;
   const files = Array.from(docsForm.elements.namedItem('files').files);
   if (!files.length) return;
+  const tooLarge = files.find(file => file.size > 10 * 1024 * 1024);
+  if (tooLarge) {
+    showStatus('O arquivo supera o limite de 10 MB: ' + tooLarge.name,true);
+    return;
+  }
+  uploadBatch ??= files.map(file => ({file, id:crypto.randomUUID(),personId}));
   changeData(async () => {
-    await transaction(['people','documents'],'readwrite',work => {
-      const store = work.objectStore('documents');
-      function saveFiles(personId) {
-        for (const file of files) store.add({personId,name:file.name,file,added:Date.now()});
-      }
-      if (!chosen) {
-        saveFiles(null);
-      } else {
-        const existing = work.objectStore('people').get(Number(chosen));
-        existing.onsuccess = () => {
-          if (existing.result) saveFiles(existing.result.id);
-          else work.abort();
-        };
-      }
-    });
+    for (const entry of uploadBatch) await addDocument(entry.file,entry.personId,entry.id);
+    uploadBatch = undefined;
     docsForm.reset();
   },files.length === 1 ? 'Documento salvo.' : 'Documentos salvos.');
 });
@@ -383,13 +430,133 @@ for (const tab of tabs) {
   });
 }
 
+function readLocalData() {
+  return new Promise((resolve,reject) => {
+    const open = indexedDB.open('EssenzaMaisaGestaoPessoas',1);
+    let missing = false;
+    open.onupgradeneeded = () => {
+      missing = true;
+      open.transaction.abort();
+    };
+    open.onerror = () => missing ? resolve({people:[],documents:[]}) : reject(open.error);
+    open.onsuccess = () => {
+      const db = open.result;
+      const tx = db.transaction(['people','documents'],'readonly');
+      const localPeople = tx.objectStore('people').getAll();
+      const localDocuments = tx.objectStore('documents').getAll();
+      tx.oncomplete = () => {
+        db.close();
+        resolve({people:localPeople.result,documents:localDocuments.result});
+      };
+      tx.onabort = () => { db.close(); reject(tx.error); };
+    };
+  });
+}
+
+async function migrationId(namespace, type, id) {
+  const source = new TextEncoder().encode([namespace,type,id].join(':'));
+  const bytes = new Uint8Array(await crypto.subtle.digest('SHA-256',source)).slice(0,16);
+  bytes[6] = (bytes[6] & 15) | 80;
+  bytes[8] = (bytes[8] & 63) | 128;
+  const hex = Array.from(bytes,b => b.toString(16).padStart(2,'0')).join('');
+  return [hex.slice(0,8),hex.slice(8,12),hex.slice(12,16),hex.slice(16,20),hex.slice(20)].join('-');
+}
+
+find('import-local').addEventListener('click', () => {
+  if (busy || !confirm('Compartilhar os cadastros e documentos deste navegador com as contas autorizadas do Maisa?')) return;
+  changeData(async () => {
+    const local = await readLocalData();
+    if (!local.people.length && !local.documents.length) {
+      throw userError('Nenhum registro local encontrado. Abra este link no navegador em que você cadastrou os dados.');
+    }
+    const namespaceKey = 'maisa-local-import-id';
+    let namespace = localStorage.getItem(namespaceKey);
+    if (!namespace) {
+      namespace = crypto.randomUUID();
+      localStorage.setItem(namespaceKey,namespace);
+    }
+    for (const person of local.people) {
+      const id = await migrationId(namespace,'people',person.id);
+      await data('maisa_people',{method:'POST',body:{...person,id},prefer:'resolution=ignore-duplicates'});
+    }
+    const skipped = [];
+    for (const doc of local.documents) {
+      if (doc.file.size > 10 * 1024 * 1024) {
+        skipped.push(doc.name);
+        continue;
+      }
+      const id = await migrationId(namespace,'documents',doc.id);
+      const personId = doc.personId ? await migrationId(namespace,'people',doc.personId) : null;
+      await addDocument(doc.file,personId,id,doc.added);
+    }
+    if (skipped.length) {
+      await refresh();
+      throw userError('Dados importados. Arquivos acima de 10 MB ficaram neste navegador: ' + skipped.join(', '));
+    }
+  },'Dados deste navegador importados.');
+});
+
+async function showWorkspace() {
+  access = await data('rpc/maisa_access',{method:'POST',body:{}});
+  if (!['admin','editor'].includes(access)) throw userError('Esta conta ainda não tem acesso à plataforma.');
+  await refresh();
+  find('login').hidden = true;
+  find('workspace').hidden = false;
+  find('signed-in').textContent = session.user?.email || 'Sessão ativa';
+  find('import-local').hidden = access !== 'admin';
+  submitButtons.forEach(button => button.disabled = false);
+}
+
+const loginForm = find('login-form');
+loginForm.addEventListener('submit', async event => {
+  event.preventDefault();
+  const submit = loginForm.querySelector('button');
+  submit.disabled = true;
+  showStatus();
+  try {
+    const body = Object.fromEntries(new FormData(loginForm));
+    body.email = body.email.trim();
+    saveSession(await request('/auth/v1/token?grant_type=password',{method:'POST',body}));
+    await showWorkspace();
+  } catch (error) {
+    saveSession(null);
+    access = null;
+    showStatus(error.userMessage ? error.message :
+      'Não foi possível entrar. Confira o e-mail e a senha ou tente novamente.',true);
+  } finally {
+    loginForm.elements.namedItem('password').value = '';
+    submit.disabled = false;
+  }
+});
+
+find('logout').addEventListener('click', async () => {
+  if (busy) return;
+  const token = session?.access_token;
+  saveSession(null);
+  access = null;
+  resetPersonForm();
+  docsForm.reset();
+  uploadBatch = undefined;
+  people = [];
+  documents = [];
+  find('people-list').replaceChildren();
+  find('docs-list').replaceChildren();
+  find('doc-person').replaceChildren(new Option('Documento geral',''));
+  find('signed-in').textContent = '';
+  find('workspace').hidden = true;
+  find('login').hidden = false;
+  showStatus('Sessão encerrada.');
+  if (token) await request('/auth/v1/logout?scope=local',{method:'POST',token}).catch(() => {});
+});
+
 (async () => {
   try {
-    database = await openDatabase();
-    await refresh();
-    submitButtons.forEach(button => button.disabled = false);
+    session = JSON.parse(sessionStorage.getItem(sessionKey));
+    if (session) await showWorkspace();
   } catch {
-    showStatus('Não foi possível acessar o armazenamento. Abra o arquivo em um navegador que permita salvar dados neste dispositivo.',true);
+    saveSession(null);
+    access = null;
+    showStatus('Entre novamente para acessar a plataforma.',true);
   }
 })();
 </script>
